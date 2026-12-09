@@ -49,34 +49,29 @@ async function sendToWebhook(url: string, submission: Submission) {
   }
 }
 
-/** Fallback until the webhook is configured: keep the existing Airtable "Registrations" columns. */
-async function sendToAirtable(submission: Submission) {
+type Delivery = "Sent to bot" | "Bot failed - add by hand" | "Bot not connected"
+
+/**
+ * Keeps a raw copy of every registration in Airtable so nothing is lost if the bot webhook is down.
+ * The bot (Make.com) creates the real Candidate / Family / Allied Health record.
+ */
+async function saveBackup(submission: Submission, delivery: Delivery) {
   const { form_type: type, fields } = submission
+  const name = (
+    type === "family" ? [str(fields.contactFirstName), str(fields.familyName)] : [str(fields.firstName), str(fields.lastName)]
+  )
+    .filter(Boolean)
+    .join(" ")
 
-  const firstName = type === "family" ? str(fields.contactFirstName) : str(fields.firstName)
-  const lastName = type === "family" ? str(fields.familyName) : str(fields.lastName)
-  const location =
-    type === "family"
-      ? [str(fields.townProperty), str(fields.state), str(fields.postcode)].filter(Boolean).join(", ")
-      : type === "nanny"
-        ? str(fields.currentLocation)
-        : str(fields.location)
-  const experience =
-    type === "professional"
-      ? str(fields.specialty)
-      : type === "nanny" && typeof fields.yearsExperience === "number"
-        ? `${fields.yearsExperience} years`
-        : ""
-
-  await submitToAirtable("AIRTABLE_REGISTER_TABLE", "Registrations", {
-    "Registration Type": type,
-    "First Name": firstName,
-    "Last Name": lastName,
+  await submitToAirtable("AIRTABLE_REGISTER_TABLE", "Website form submissions", {
+    "Submission ID": submission.message_id,
+    "Form type": type,
+    Name: name,
     Email: submission.email,
     Phone: submission.phone,
-    Location: location,
-    "Experience / Specialty": experience,
-    Message: submission.text,
+    Summary: submission.text,
+    "Raw data": JSON.stringify(submission.fields),
+    Delivery: delivery,
     "Submitted At": new Date().toISOString(),
   })
 }
@@ -118,16 +113,28 @@ export async function POST(request: Request) {
 
   const submission = buildSubmission(type, values)
 
-  try {
-    const webhookUrl = process.env.MAKE_INTAKE_WEBHOOK_URL
-    if (webhookUrl) {
+  let delivery: Delivery = "Bot not connected"
+  const webhookUrl = process.env.MAKE_INTAKE_WEBHOOK_URL
+  if (webhookUrl) {
+    try {
       await sendToWebhook(webhookUrl, submission)
-    } else {
-      await sendToAirtable(submission)
+      delivery = "Sent to bot"
+    } catch (error) {
+      delivery = "Bot failed - add by hand"
+      console.error("Register webhook failed:", error instanceof Error ? error.message : error)
     }
-    return NextResponse.json({ success: true })
-  } catch (error) {
-    console.error("Register submission failed:", error instanceof Error ? error.message : error)
-    return NextResponse.json({ error: DELIVERY_ERROR }, { status: 502 })
   }
+
+  let backupSaved = false
+  try {
+    await saveBackup(submission, delivery)
+    backupSaved = true
+  } catch (error) {
+    console.error("Register Airtable backup failed:", error instanceof Error ? error.message : error)
+  }
+
+  if (delivery === "Sent to bot" || backupSaved) {
+    return NextResponse.json({ success: true })
+  }
+  return NextResponse.json({ error: DELIVERY_ERROR }, { status: 502 })
 }
